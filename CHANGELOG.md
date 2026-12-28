@@ -4,6 +4,15 @@ All notable changes to lazily-go are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/) and tracks the shared
 [`lazily-spec`](https://github.com/lazily-hub/lazily-spec) protocol version.
 
+## Unreleased
+
+### Fixed
+
+- `TextCrdt` reads text of any length. The order was computed with one call per
+  character of a run, and a goroutine stack overflow ends the process. An op
+  with the id `{0, 0}`, which stands for the document start, no longer recurses
+  without end. `Gc` of a run of tombstones takes one pass, not one per element.
+
 ## v0.33.0 — 2026-11-27
 
 ### Added

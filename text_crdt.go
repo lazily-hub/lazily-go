@@ -241,18 +241,29 @@ func (t *TextCrdt) orderedIds(includeDeleted bool) []OpId {
 		})
 	}
 
-	var out []OpId
-	var dfs func(originKey OpId)
-	dfs = func(originKey OpId) {
-		for _, id := range byOrigin[originKey] {
-			elem := t.elems[id]
-			if includeDeleted || elem.deleted == nil {
-				out = append(out, id)
-			}
-			dfs(id)
+	// An explicit stack: a chain of left-origins is as long as the text, and a
+	// goroutine stack overflow is fatal. Each list goes on it in reverse, so
+	// the most recent sibling comes off first.
+	var out, stack []OpId
+	push := func(originKey OpId) {
+		list := byOrigin[originKey]
+		for i := len(list) - 1; i >= 0; i-- {
+			stack = append(stack, list[i])
 		}
 	}
-	dfs(textRootKey)
+	push(textRootKey)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if includeDeleted || t.elems[id].deleted == nil {
+			out = append(out, id)
+		}
+		// A malformed op can carry the id that stands for the document start.
+		// Its bucket is being walked already.
+		if id != textRootKey {
+			push(id)
+		}
+	}
 	if includeDeleted {
 		t.orderedAllCache = out
 	} else {
@@ -408,27 +419,35 @@ func (t *TextCrdt) mergeElem(id OpId, oe *textElem) bool {
 // parent). Returns the number removed.
 func (t *TextCrdt) GcWith(isStable func(deleteOpId OpId) bool) int {
 	removed := 0
-	for {
-		referenced := map[OpId]struct{}{}
-		for _, e := range t.elems {
-			if e.origin != nil {
-				referenced[*e.origin] = struct{}{}
-			}
+	references := map[OpId]int{}
+	for _, e := range t.elems {
+		if e.origin != nil {
+			references[*e.origin]++
 		}
-		var collectable []OpId
-		for id, e := range t.elems {
-			if e.deleted != nil && isStable(*e.deleted) {
-				if _, ref := referenced[id]; !ref {
-					collectable = append(collectable, id)
-				}
-			}
+	}
+	var candidates []OpId
+	for id, e := range t.elems {
+		if e.deleted != nil && references[id] == 0 {
+			candidates = append(candidates, id)
 		}
-		if len(collectable) == 0 {
-			break
+	}
+	// Each removal releases at most one origin, so a run of tombstones costs
+	// one step per element and not one scan of the document per element.
+	for len(candidates) > 0 {
+		id := candidates[len(candidates)-1]
+		candidates = candidates[:len(candidates)-1]
+		e := t.elems[id]
+		if !isStable(*e.deleted) {
+			continue
 		}
-		for _, k := range collectable {
-			delete(t.elems, k)
-			removed++
+		delete(t.elems, id)
+		removed++
+		if e.origin == nil {
+			continue
+		}
+		references[*e.origin]--
+		if o, ok := t.elems[*e.origin]; ok && o.deleted != nil && references[*e.origin] == 0 {
+			candidates = append(candidates, *e.origin)
 		}
 	}
 	if removed > 0 {
