@@ -258,9 +258,34 @@ func msgpackDecodeValue(data []byte) (any, error) {
 	return value, nil
 }
 
+// msgpackMaxDepth is the nesting limit of encoding/json. The decoded tree goes
+// through that package, which refuses anything deeper, so the reader can stop
+// at the same depth. Without a limit a frame of a few megabytes overflows the
+// goroutine stack, which ends the process.
+const msgpackMaxDepth = 10000
+
 type msgpackReader struct {
 	buf []byte
 	pos int
+	// depth counts the open arrays and maps, owed the elements they have
+	// announced and not yet read.
+	depth int
+	owed  int
+}
+
+// open enters an array or map of n elements and returns how many to allocate
+// for. Each element takes at least one byte, so an announced length that the
+// rest of the frame cannot hold gets no allocation.
+func (r *msgpackReader) open(n int) (int, error) {
+	if r.depth == msgpackMaxDepth {
+		return 0, fmt.Errorf("msgpack codec: exceeded max depth")
+	}
+	r.depth++
+	r.owed += n
+	if r.owed > len(r.buf)-r.pos {
+		return 0, nil
+	}
+	return n, nil
 }
 
 func (r *msgpackReader) take(n int) ([]byte, error) {
@@ -382,8 +407,14 @@ func (r *msgpackReader) stringBody(n int) (any, error) {
 }
 
 func (r *msgpackReader) arrayBody(n int) (any, error) {
-	out := make([]any, 0, min(n, 1024))
+	size, err := r.open(n)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { r.depth-- }()
+	out := make([]any, 0, size)
 	for i := 0; i < n; i++ {
+		r.owed--
 		element, err := r.value()
 		if err != nil {
 			return nil, err
@@ -394,8 +425,14 @@ func (r *msgpackReader) arrayBody(n int) (any, error) {
 }
 
 func (r *msgpackReader) mapBody(n int) (any, error) {
-	out := make(map[string]any, n)
+	size, err := r.open(2 * n) // a key and a value each
+	if err != nil {
+		return nil, err
+	}
+	defer func() { r.depth-- }()
+	out := make(map[string]any, size/2)
 	for i := 0; i < n; i++ {
+		r.owed -= 2
 		rawKey, err := r.value()
 		if err != nil {
 			return nil, err

@@ -12,6 +12,10 @@ All notable changes to lazily-go are documented here. This project adheres to
   character of a run, and a goroutine stack overflow ends the process. An op
   with the id `{0, 0}`, which stands for the document start, no longer recurses
   without end. `Gc` of a run of tombstones takes one pass, not one per element.
+- The MessagePack decoder refuses a frame nested deeper than 10,000 levels, the
+  limit of `encoding/json`, instead of overflowing the stack, and does not
+  allocate for a length prefix that the frame cannot hold: five bytes could ask
+  for more memory than the machine has.
 
 ## v0.33.0 — 2026-11-27
 
