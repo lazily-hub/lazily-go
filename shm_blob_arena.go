@@ -415,8 +415,8 @@ func (a *ShmBlobArena) validEntry(ref ShmBlobRef) *shmArenaEntry {
 }
 
 // ValidateBlobRef validates a ShmBlobRef descriptor against expected bounds:
-// all header fields must be non-negative, and Len must not exceed maxLen when
-// maxLen is non-nil. Mirrors Dart `validateBlobRef({int? maxLen})`.
+// all header fields but Checksum, whose 64 bits may be any value, must be
+// non-negative, and Len must not exceed maxLen when maxLen is non-nil.
 func ValidateBlobRef(ref ShmBlobRef, maxLen *int64) bool {
 	if ref.Offset < 0 {
 		return false
@@ -428,9 +428,6 @@ func ValidateBlobRef(ref ShmBlobRef, maxLen *int64) bool {
 		return false
 	}
 	if ref.Epoch < 0 {
-		return false
-	}
-	if ref.Checksum < 0 {
 		return false
 	}
 	if maxLen != nil && ref.Len > *maxLen {

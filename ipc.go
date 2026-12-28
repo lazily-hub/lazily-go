@@ -226,6 +226,10 @@ func (k BlobBackendKind) routerIndex() (int, bool) {
 // to Shm and is omitted on the wire when default, so a descriptor minted before
 // the field existed round-trips byte-identically. A present value outside the
 // enum is rejected on decode (#lzblobbackendstrict).
+//
+// Checksum holds the 64 bits of the payload's checksum, which is a u64 on the
+// wire. A checksum above 2^63 - 1 is negative here; uint64(r.Checksum) is its
+// value.
 type ShmBlobRef struct {
 	Offset     int64           `json:"offset"`
 	Len        int64           `json:"len"`
@@ -252,24 +256,25 @@ func (r ShmBlobRef) MarshalJSON() ([]byte, error) {
 		Len        int64  `json:"len"`
 		Generation int64  `json:"generation"`
 		Epoch      int64  `json:"epoch"`
-		Checksum   int64  `json:"checksum"`
+		Checksum   uint64 `json:"checksum"`
 		Backend    string `json:"backend,omitempty"`
 	}
-	w := wire{r.Offset, r.Len, r.Generation, r.Epoch, r.Checksum, ""}
+	w := wire{r.Offset, r.Len, r.Generation, r.Epoch, uint64(r.Checksum), ""}
 	if !r.Backend.IsDefault() {
 		w.Backend = string(r.Backend.Normalized())
 	}
 	return json.Marshal(w)
 }
 
-// NewShmBlobRef constructs a ShmBlobRef, rejecting negative fields.
+// NewShmBlobRef constructs a ShmBlobRef, rejecting negative fields. A negative
+// checksum is the upper half of the u64 range, so it is accepted.
 func NewShmBlobRef(offset, length, generation, epoch, checksum int64) (ShmBlobRef, error) {
 	for _, f := range []struct {
 		name string
 		v    int64
 	}{
 		{"offset", offset}, {"len", length}, {"generation", generation},
-		{"epoch", epoch}, {"checksum", checksum},
+		{"epoch", epoch},
 	} {
 		if f.v < 0 {
 			return ShmBlobRef{}, fmt.Errorf("%s must be a non-negative integer (was %d)", f.name, f.v)
@@ -308,13 +313,13 @@ func (r *ShmBlobRef) UnmarshalJSON(b []byte) error {
 		Len        int64   `json:"len"`
 		Generation int64   `json:"generation"`
 		Epoch      int64   `json:"epoch"`
-		Checksum   int64   `json:"checksum"`
+		Checksum   uint64  `json:"checksum"`
 		Backend    *string `json:"backend"`
 	}
 	if err := json.Unmarshal(b, &x); err != nil {
 		return err
 	}
-	if x.Offset < 0 || x.Len < 0 || x.Generation < 0 || x.Epoch < 0 || x.Checksum < 0 {
+	if x.Offset < 0 || x.Len < 0 || x.Generation < 0 || x.Epoch < 0 {
 		return fmt.Errorf("ShmBlobRef fields must be non-negative")
 	}
 	backend := BackendShm
@@ -330,7 +335,7 @@ func (r *ShmBlobRef) UnmarshalJSON(b []byte) error {
 		Len:        x.Len,
 		Generation: x.Generation,
 		Epoch:      x.Epoch,
-		Checksum:   x.Checksum,
+		Checksum:   int64(x.Checksum),
 		Backend:    backend,
 	}
 	return nil
@@ -338,7 +343,7 @@ func (r *ShmBlobRef) UnmarshalJSON(b []byte) error {
 
 func (r ShmBlobRef) String() string {
 	return fmt.Sprintf("ShmBlobRef(offset=%d, len=%d, generation=%d, epoch=%d, checksum=%d, backend=%s)",
-		r.Offset, r.Len, r.Generation, r.Epoch, r.Checksum, r.Backend.Normalized())
+		r.Offset, r.Len, r.Generation, r.Epoch, uint64(r.Checksum), r.Backend.Normalized())
 }
 
 // ---------------------------------------------------------------------------

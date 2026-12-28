@@ -8,6 +8,11 @@ All notable changes to lazily-go are documented here. This project adheres to
 
 ### Fixed
 
+- A `ShmBlobRef` whose checksum is above 2^63 - 1, which is half of all
+  descriptors, was written to JSON and MessagePack as a negative number, which
+  other bindings refuse, and was refused when read. Both codecs now carry the
+  `u64`. `Checksum` stays an `int64` that holds the 64 bits, so `NewShmBlobRef`
+  and `ValidateBlobRef` accept a negative one. On the wire it is still refused.
 - `MvRegister.Merge` brought back values that the other replica had already
   replaced, and a write that observed only some of the values replaced none.
   `MvRegister.Merge` and `PnCounter.Merge` now return whether the value changed.
