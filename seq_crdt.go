@@ -122,15 +122,18 @@ func keyBetween(lo, hi []byte) []byte {
 		result = append(result, byte(a))
 		i++
 		if a < b {
-			// Dropped below hi; append the midpoint to +∞.
-			var tail []byte
-			if i < loLen {
-				tail = keyBetween(lo[i:], nil)
-			} else {
-				tail = keyBetween(nil, nil)
+			// Dropped below hi, so only lo bounds the rest: keep its 255s and
+			// end with the midpoint to +∞. A loop, because a peer's key can be
+			// all 255s.
+			for i < loLen && lo[i] == 255 {
+				result = append(result, 255)
+				i++
 			}
-			result = append(result, tail...)
-			return result
+			next := 0
+			if i < loLen {
+				next = int(lo[i])
+			}
+			return append(result, byte((next+256)/2))
 		}
 		// a == b: shared prefix, continue.
 	}

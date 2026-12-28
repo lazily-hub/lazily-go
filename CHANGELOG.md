@@ -16,6 +16,10 @@ All notable changes to lazily-go are documented here. This project adheres to
   limit of `encoding/json`, instead of overflowing the stack, and does not
   allocate for a length prefix that the frame cannot hold: five bytes could ask
   for more memory than the machine has.
+- Position keys that start with many 255s are extended in linear time without
+  recursion, in `SeqCrdt` and `LosslessTreeCrdt`.
+- `LosslessTreeCrdt` renders a tree of any depth, and applies an update that
+  lists children before their parents without one pass per level.
 
 ## v0.33.0 — 2026-11-27
 

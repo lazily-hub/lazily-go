@@ -34,6 +34,7 @@ package lazily
 //     prev_left / prev_right (snake_case on the wire).
 
 import (
+	"container/heap"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -173,12 +174,16 @@ func treeKeyBetween(lo, hi []int) []int {
 		result = append(result, a)
 		i++
 		if a < b {
-			var loTail []int
-			if lo != nil && i <= len(lo) {
-				loTail = lo[i:]
+			// Only lo bounds the rest; see keyBetween.
+			for i < loLen && lo[i] >= 255 {
+				result = append(result, lo[i])
+				i++
 			}
-			result = append(result, treeKeyBetween(loTail, nil)...)
-			return result
+			next := 0
+			if i < loLen {
+				next = lo[i]
+			}
+			return append(result, (next+256)/2)
 		}
 	}
 	result = append(result, 128)
@@ -770,14 +775,10 @@ func (t *LosslessTreeCrdt) get(id OpId) *treeNode {
 	return t.nodes[id]
 }
 
-// indexAdd inserts childID under parent in the secondary index. Idempotent
-// under apply replay (CreateNode on an already-present id returns early).
+// indexAdd inserts childID under parent in the secondary index. Every caller
+// has just created the node (replaying an op on an already-present id returns
+// early), so childID cannot be in the index yet.
 func (t *LosslessTreeCrdt) indexAdd(parent, childID OpId) {
-	for _, existing := range t.childrenByParent[parent] {
-		if existing == childID {
-			return
-		}
-	}
 	t.childrenByParent[parent] = append(t.childrenByParent[parent], childID)
 }
 
@@ -810,21 +811,24 @@ func (t *LosslessTreeCrdt) liveChildren(parent OpId) []OpId {
 // order (depth-first over live children).
 func (t *LosslessTreeCrdt) Render() string {
 	var out []byte
-	var walk func(id OpId)
-	walk = func(id OpId) {
+	// An explicit stack: a peer decides how deep elements nest.
+	stack := []OpId{TreeRoot}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		r := t.get(id)
 		if r == nil {
-			return
+			continue
 		}
 		if r.body.kind == "leaf" {
 			out = append(out, r.body.text.Text()...)
-			return
+			continue
 		}
-		for _, child := range t.liveChildren(id) {
-			walk(child)
+		kids := t.liveChildren(id)
+		for i := len(kids) - 1; i >= 0; i-- {
+			stack = append(stack, kids[i])
 		}
 	}
-	walk(TreeRoot)
 	return string(out)
 }
 
@@ -1091,46 +1095,117 @@ func (t *LosslessTreeCrdt) ApplyUpdate(update TreeUpdate) {
 	t.drainBuffered()
 }
 
+// treeTurn is the turn at which a buffered op is tried: a pass over the buffer
+// and the op's index in it.
+type treeTurn struct{ pass, index int }
+
+type treeTurns []treeTurn
+
+func (q treeTurns) Len() int { return len(q) }
+func (q treeTurns) Less(i, j int) bool {
+	if q[i].pass != q[j].pass {
+		return q[i].pass < q[j].pass
+	}
+	return q[i].index < q[j].index
+}
+func (q treeTurns) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *treeTurns) Push(x any)   { *q = append(*q, x.(treeTurn)) }
+func (q *treeTurns) Pop() any {
+	old := *q
+	last := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return last
+}
+
+// drainBuffered applies every buffered op whose dependencies are present, in
+// the order of repeated passes over the buffer. An op that has to wait is tried
+// again only when what it waits for arrives, so an update that lists children
+// before their parents does not cost one pass per level.
 func (t *LosslessTreeCrdt) drainBuffered() {
-	for {
-		progressed := false
-		pending := t.buffered
-		t.buffered = nil
-		for _, op := range pending {
-			if t.frontier.Contains(op.Id) {
-				continue
-			}
-			if t.dependenciesReady(op) {
-				t.applyOp(op)
-				t.record(op)
-				progressed = true
-			} else {
-				t.buffered = append(t.buffered, op)
-			}
+	pending := t.buffered
+	t.buffered = nil
+	turns := make(treeTurns, len(pending))
+	for i := range pending {
+		turns[i] = treeTurn{0, i}
+	}
+	waiting := map[treeDependency][]int{}
+	held := make([]bool, len(pending))
+	for len(turns) > 0 {
+		turn := heap.Pop(&turns).(treeTurn)
+		op := pending[turn.index]
+		if t.frontier.Contains(op.Id) {
+			held[turn.index] = false
+			continue
 		}
-		if !progressed {
-			break
+		if missing, blocked := t.missingDependency(op); blocked {
+			held[turn.index] = true
+			waiting[missing] = append(waiting[missing], turn.index)
+			continue
+		}
+		held[turn.index] = false
+		t.applyOp(op)
+		t.record(op)
+		arrived := []treeDependency{{id: op.Id}}
+		switch k := op.Kind.(type) {
+		case TreeOpCreateNode:
+			arrived = append(arrived, treeDependency{node: true, id: k.Id})
+		case TreeOpSplitLeaf:
+			arrived = append(arrived, treeDependency{node: true, id: k.NewId})
+		}
+		for _, dependency := range arrived {
+			for _, index := range waiting[dependency] {
+				pass := turn.pass
+				if index < turn.index {
+					pass++
+				}
+				heap.Push(&turns, treeTurn{pass, index})
+			}
+			delete(waiting, dependency)
+		}
+	}
+	for i, op := range pending {
+		if held[i] && !t.frontier.Contains(op.Id) {
+			t.buffered = append(t.buffered, op)
 		}
 	}
 }
 
-func (t *LosslessTreeCrdt) dependenciesReady(op TreeOp) bool {
+// treeDependency is what a buffered op waits for: a node, or an op's dot.
+type treeDependency struct {
+	node bool
+	id   OpId
+}
+
+// missingDependency returns the first dependency of op that is not present.
+func (t *LosslessTreeCrdt) missingDependency(op TreeOp) (treeDependency, bool) {
+	var nodes, dots []OpId
 	switch k := op.Kind.(type) {
 	case TreeOpCreateNode:
-		return t.get(k.Parent) != nil
+		nodes = []OpId{k.Parent}
 	case TreeOpTombstone:
-		return t.get(k.Node) != nil
+		nodes = []OpId{k.Node}
 	case TreeOpReorder:
-		return t.get(k.Node) != nil
+		nodes = []OpId{k.Node}
 	case TreeOpLeafEdit:
-		return t.get(k.Node) != nil && t.frontier.Contains(k.Prev)
+		nodes, dots = []OpId{k.Node}, []OpId{k.Prev}
 	case TreeOpSplitLeaf:
-		return t.get(k.Node) != nil && t.frontier.Contains(k.Prev)
+		nodes, dots = []OpId{k.Node}, []OpId{k.Prev}
 	case TreeOpMergeLeaves:
-		return t.get(k.Left) != nil && t.get(k.Right) != nil &&
-			t.frontier.Contains(k.PrevLeft) && t.frontier.Contains(k.PrevRight)
+		nodes, dots = []OpId{k.Left, k.Right}, []OpId{k.PrevLeft, k.PrevRight}
+	default:
+		return treeDependency{}, true
 	}
-	return false
+	for _, id := range nodes {
+		if t.get(id) == nil {
+			return treeDependency{node: true, id: id}, true
+		}
+	}
+	for _, id := range dots {
+		if !t.frontier.Contains(id) {
+			return treeDependency{id: id}, true
+		}
+	}
+	return treeDependency{}, false
 }
 
 func (t *LosslessTreeCrdt) commitLocal(op TreeOp) {
