@@ -20,6 +20,10 @@ All notable changes to lazily-go are documented here. This project adheres to
   recursion, in `SeqCrdt` and `LosslessTreeCrdt`.
 - `LosslessTreeCrdt` renders a tree of any depth, and applies an update that
   lists children before their parents without one pass per level.
+- `SemTree`, `StateChart`, views and chains of computeds work at any depth. The
+  depth of chart states and the exit set of a transition take linear time.
+- `ChartDefFromJSON` refuses a cycle of `parent` or `initial` states, which
+  overflowed the stack or looped forever on entry or on an event.
 
 ## v0.33.0 — 2026-11-27
 

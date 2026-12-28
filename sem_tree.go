@@ -47,7 +47,7 @@ type semNode[V comparable, D comparable] struct {
 	id            string
 	valueCell     *Source[V]
 	childKeysCell *Source[*semChildKeys]
-	childSlots    map[string]*Computed[D]
+	children      map[string]*semNode[V, D]
 	slot          *Computed[D]
 }
 
@@ -79,50 +79,127 @@ func BuildSemTree[V comparable, D comparable](
 	return tree
 }
 
-func (t *SemTree[V, D]) build(spec TreeNodeSpec[V]) *semNode[V, D] {
+// semOpenNode is a node whose children are being built.
+type semOpenNode[V comparable, D comparable] struct {
+	node       *semNode[V, D]
+	keys       []string
+	specs      map[string]TreeNodeSpec[V]
+	next       int
+	childOrder []string
+}
+
+// build creates the nodes, each before its children and each slot after them.
+// An explicit stack, because the tree nests as deep as its document.
+func (t *SemTree[V, D]) build(rootSpec TreeNodeSpec[V]) {
+	open := []*semOpenNode[V, D]{t.openNode(rootSpec)}
+	for len(open) > 0 {
+		top := open[len(open)-1]
+		if top.next < len(top.keys) {
+			spec, ok := top.specs[top.keys[top.next]]
+			top.next++
+			if ok {
+				open = append(open, t.openNode(spec))
+			}
+			continue
+		}
+		open = open[:len(open)-1]
+		t.finishNode(top.node, top.childOrder)
+		if len(open) > 0 {
+			parent := open[len(open)-1]
+			parent.childOrder = append(parent.childOrder, top.node.id)
+			parent.node.children[top.node.id] = top.node
+		}
+	}
+}
+
+func (t *SemTree[V, D]) openNode(spec TreeNodeSpec[V]) *semOpenNode[V, D] {
 	node := &semNode[V, D]{
-		id:         spec.ID,
-		valueCell:  NewSource[V](t.ctx, spec.Value),
-		childSlots: map[string]*Computed[D]{},
+		id:        spec.ID,
+		valueCell: NewSource[V](t.ctx, spec.Value),
+		children:  map[string]*semNode[V, D]{},
 	}
 	t.nodes[spec.ID] = node
 
-	childOrder := []string{}
+	open := &semOpenNode[V, D]{node: node, childOrder: []string{}}
 	if kids := spec.Children; kids != nil {
-		order := kids.Order
-		if order == nil {
+		open.specs = kids.Values
+		open.keys = kids.Order
+		if open.keys == nil {
 			// Dart falls back to values.keys (insertion order). Go maps have no
 			// stable iteration order, so sort for determinism. The conformance
 			// fixtures always supply an explicit order.
-			order = sortedTreeChildKeys(kids.Values)
-		}
-		for _, childKey := range order {
-			childSpec, ok := kids.Values[childKey]
-			if !ok {
-				continue
-			}
-			childNode := t.build(childSpec)
-			childOrder = append(childOrder, childSpec.ID)
-			node.childSlots[childSpec.ID] = childNode.slot
+			open.keys = sortedTreeChildKeys(kids.Values)
 		}
 	}
+	return open
+}
 
+func (t *SemTree[V, D]) finishNode(node *semNode[V, D], childOrder []string) {
 	node.childKeysCell = NewSource[*semChildKeys](t.ctx, &semChildKeys{order: childOrder})
 
 	// Register the memo AFTER childKeysCell is set, so the memo observes it.
 	node.slot = NewComputed[D](t.ctx, func(c *Compute) D {
 		v := Get(c, node.valueCell)
 		keys := Get(c, node.childKeysCell)
+		t.computeBelow(node, keys)
 		ds := make([]D, 0, len(keys.order))
 		for _, kid := range keys.order {
-			if childSlot, ok := node.childSlots[kid]; ok {
-				ds = append(ds, Get(c, childSlot))
+			if child, ok := node.children[kid]; ok {
+				ds = append(ds, Get(c, child.slot))
 			}
 		}
 		return t.fold(v, ds)
 	})
+}
 
-	return node
+// computeBelow computes the uncached nodes below node, children first and left
+// to right: the order in which nested reads compute them. The reads that follow
+// find every child cached, so no read nests deeper than one level.
+func (t *SemTree[V, D]) computeBelow(node *semNode[V, D], keys *semChildKeys) {
+	stack := appendUncached(nil, node, keys)
+	if len(stack) == 0 {
+		return
+	}
+	// Parents first and right to left: the reverse of the order to compute in.
+	var order []*semNode[V, D]
+	for len(stack) > 0 {
+		below := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		order = append(order, below)
+		stack = appendUncached(stack, below, below.childKeysCell.Peek())
+	}
+	left := len(order)
+	defer func() {
+		if left == 0 {
+			return
+		}
+		// The fold of order[left-1] panicked. Nested reads would have
+		// subscribed every node on the way down to it, so that an edit below
+		// still reaches the readers above.
+		for _, reader := range append(order[:left], node) {
+			self := reader.slot.self
+			reader.valueCell.trackTo(self)
+			reader.childKeysCell.trackTo(self)
+			for _, kid := range reader.childKeysCell.Peek().order {
+				if child, ok := reader.children[kid]; ok {
+					child.slot.trackTo(self)
+				}
+			}
+		}
+	}()
+	for ; left > 0; left-- {
+		order[left-1].slot.Get()
+	}
+}
+
+// appendUncached appends the children of node that a read would compute.
+func appendUncached[V comparable, D comparable](out []*semNode[V, D], node *semNode[V, D], keys *semChildKeys) []*semNode[V, D] {
+	for _, kid := range keys.order {
+		if child, ok := node.children[kid]; ok && !child.slot.cachedNow() {
+			out = append(out, child)
+		}
+	}
+	return out
 }
 
 // SetValue sets the value of node id. Returns an error if the node is absent.

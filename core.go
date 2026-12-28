@@ -894,26 +894,85 @@ func (s *Computed[T]) refresh() bool {
 	if s.refreshing {
 		return false // cyclic graph: treat the back-edge as unchanged
 	}
-	dependencyChanged := false
-	if s.hasValue && !s.forceRecompute {
-		deps := make([]reactiveNode, 0, len(s.dependencies))
-		for d := range s.dependencies {
-			deps = append(deps, d)
-		}
-		s.refreshing = true
-		for _, d := range deps {
-			if d.refresh() {
-				dependencyChanged = true
-			}
-		}
-		s.refreshing = false
-		if !dependencyChanged {
-			// Nothing upstream moved: the cached value is still correct.
-			s.markClean()
-			return false
-		}
+	if s.beginCheck() {
+		return checkDependencies(s)
 	}
 	return s.recomputeNow()
+}
+
+// beginCheck reports whether this slot has to check its dependencies to find
+// out if it is stale, and if so marks the check as running.
+func (s *Computed[T]) beginCheck() bool {
+	if s.disposed || s.cached || s.refreshing || !s.hasValue || s.forceRecompute {
+		return false
+	}
+	s.refreshing = true
+	return true
+}
+
+// endCheck brings the slot up to date once its dependencies are, and reports
+// whether its value changed.
+func (s *Computed[T]) endCheck(dependencyChanged bool) bool {
+	s.refreshing = false
+	if !dependencyChanged {
+		// Nothing upstream moved: the cached value is still correct.
+		s.markClean()
+		return false
+	}
+	return s.recomputeNow()
+}
+
+// checkable is a value-bearing node that refreshes in two halves, so that
+// checkDependencies can visit its dependencies in between.
+type checkable interface {
+	reactiveNode
+	beginCheck() bool
+	endCheck(dependencyChanged bool) bool
+}
+
+// dependencyCheck is one node of checkDependencies' stack.
+type dependencyCheck struct {
+	node    checkable
+	deps    []reactiveNode
+	next    int
+	changed bool
+}
+
+func newDependencyCheck(node checkable) dependencyCheck {
+	upstream := node.node().dependencies
+	deps := make([]reactiveNode, 0, len(upstream))
+	for d := range upstream {
+		deps = append(deps, d)
+	}
+	return dependencyCheck{node: node, deps: deps}
+}
+
+// checkDependencies finishes a refresh whose beginCheck returned true:
+// dependencies first, depth first, with an explicit stack because a chain of
+// computeds is as long as the data it was built from.
+func checkDependencies(root checkable) bool {
+	stack := []dependencyCheck{newDependencyCheck(root)}
+	for {
+		top := &stack[len(stack)-1]
+		if top.next < len(top.deps) {
+			dep := top.deps[top.next]
+			top.next++
+			if below, ok := dep.(checkable); ok && below.beginCheck() {
+				stack = append(stack, newDependencyCheck(below))
+			} else if dep.refresh() {
+				top.changed = true
+			}
+			continue
+		}
+		changed := top.node.endCheck(top.changed)
+		stack = stack[:len(stack)-1]
+		if len(stack) == 0 {
+			return changed
+		}
+		if changed {
+			stack[len(stack)-1].changed = true
+		}
+	}
 }
 
 // markClean records that this slot's existing value is current again, without

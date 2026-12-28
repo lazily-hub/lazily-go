@@ -197,8 +197,25 @@ func ChartDefFromJSON(data []byte) (*ChartDef, error) {
 		})
 	}
 
-	depths := map[string]int{}
-	computeDepth(stateDefs, root, 0, depths)
+	depths := make(map[string]int, len(keys))
+	depths[root] = 0
+	open := []string{root}
+	for len(open) > 0 {
+		id := open[len(open)-1]
+		open = open[:len(open)-1]
+		for _, child := range kids[id] {
+			depths[child] = depths[id] + 1
+			open = append(open, child)
+		}
+	}
+	for _, key := range keys {
+		if _, ok := depths[key]; !ok {
+			return nil, fmt.Errorf("state %s: parent states form a cycle", key)
+		}
+	}
+	if id, ok := entryCycle(keys, stateDefs, kids); ok {
+		return nil, fmt.Errorf("state %s: initial states form a cycle", id)
+	}
 
 	return &ChartDef{
 		states:   stateDefs,
@@ -455,13 +472,50 @@ func parseTransition(raw any) (transition, error) {
 	return transition{}, errors.New("transition must be a string or object")
 }
 
-func computeDepth(states map[string]stateDef, id string, current int, out map[string]int) {
-	out[id] = current
-	for childID, sd := range states {
-		if sd.parent == id {
-			computeDepth(states, childID, current+1, out)
+// entryCycle finds a state whose default entry leads back to itself. Entering
+// it would never reach a leaf.
+func entryCycle(keys []string, states map[string]stateDef, kids map[string][]string) (string, bool) {
+	enters := func(id string) []string {
+		switch sd := states[id]; sd.kind {
+		case kindCompound:
+			return []string{sd.initial}
+		case kindParallel:
+			return kids[id]
+		default:
+			return nil
 		}
 	}
+	type entry struct {
+		id      string
+		targets []string
+	}
+	entered := make(map[string]bool, len(keys)) // false while its descent is open
+	for _, key := range keys {
+		if _, seen := entered[key]; seen {
+			continue
+		}
+		entered[key] = false
+		path := []entry{{key, enters(key)}}
+		for len(path) > 0 {
+			top := &path[len(path)-1]
+			if len(top.targets) == 0 {
+				entered[top.id] = true
+				path = path[:len(path)-1]
+				continue
+			}
+			target := top.targets[0]
+			top.targets = top.targets[1:]
+			finished, seen := entered[target]
+			if seen && !finished {
+				return target, true
+			}
+			if !seen {
+				entered[target] = false
+				path = append(path, entry{target, enters(target)})
+			}
+		}
+	}
+	return "", false
 }
 
 func orderOf(order map[string]int, id string) int {
@@ -506,6 +560,32 @@ func (d *ChartDef) lca(a, b string) string {
 		}
 	}
 	return d.root
+}
+
+// properDescendants returns the states of set that lie strictly below anc. It
+// climbs through each state once, however deep the chart is.
+func (d *ChartDef) properDescendants(set map[string]struct{}, anc string) map[string]struct{} {
+	below := map[string]bool{anc: false}
+	out := map[string]struct{}{}
+	var climbed []string
+	for s := range set {
+		climbed = climbed[:0]
+		isBelow := false
+		for cur := s; cur != ""; cur = d.parentOf(cur) {
+			if known, ok := below[cur]; ok {
+				isBelow = known || cur == anc
+				break
+			}
+			climbed = append(climbed, cur)
+		}
+		for _, id := range climbed {
+			below[id] = isBelow
+		}
+		if below[s] {
+			out[s] = struct{}{}
+		}
+	}
+	return out
 }
 
 // isProperDescendant reports whether desc is a proper descendant of anc.
@@ -816,12 +896,7 @@ func (sc *StateChart) computeExitEnter(source string, t transition, leaf string,
 	}
 
 	// Exit set: active proper-descendants of the lca.
-	exit = map[string]struct{}{}
-	for s := range config {
-		if def.isProperDescendant(s, lca) {
-			exit[s] = struct{}{}
-		}
-	}
+	exit = def.properDescendants(config, lca)
 
 	enter = map[string]struct{}{}
 	if isHistory(def.kind(target)) {
@@ -877,22 +952,29 @@ func (sc *StateChart) restoreViaHistory(hist, region string, enter map[string]st
 
 // enterSubtree enters state and its default descendants, recording entry actions
 // top-down.
-func (sc *StateChart) enterSubtree(state string, enter map[string]struct{}, actions *[]string) {
+//
+// An explicit stack: a chart nests as deep as its document. The descent ends
+// because ChartDefFromJSON refuses a cycle of initial states.
+func (sc *StateChart) enterSubtree(start string, enter map[string]struct{}, actions *[]string) {
 	def := sc.def
-	enter[state] = struct{}{}
-	if sd, ok := def.states[state]; ok {
+	stack := []string{start}
+	for len(stack) > 0 {
+		state := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		enter[state] = struct{}{}
+		kind := def.kind(state)
+		sd := def.states[state]
 		*actions = append(*actions, sd.entry...)
-	}
-	switch def.kind(state) {
-	case kindAtomic, kindFinal, kindHistoryShallow, kindHistoryDeep:
-		return
-	case kindCompound:
-		if sd, ok := def.states[state]; ok && sd.initial != "" {
-			sc.enterSubtree(sd.initial, enter, actions)
-		}
-	case kindParallel:
-		for _, region := range def.children[state] {
-			sc.enterSubtree(region, enter, actions)
+		switch kind {
+		case kindCompound:
+			if sd.initial != "" {
+				stack = append(stack, sd.initial)
+			}
+		case kindParallel:
+			regions := def.children[state]
+			for i := len(regions) - 1; i >= 0; i-- {
+				stack = append(stack, regions[i])
+			}
 		}
 	}
 }
@@ -938,12 +1020,7 @@ func (sc *StateChart) recordRegion(region, histChild string, config map[string]s
 		}
 	} else {
 		// Deep: record every active state strictly below `region`.
-		var set []string
-		for s := range config {
-			if def.isProperDescendant(s, region) {
-				set = append(set, s)
-			}
-		}
+		set := keysOf(def.properDescendants(config, region))
 		sort.Strings(set)
 		sc.history[histChild] = deepRecording{set: set}
 	}

@@ -245,7 +245,7 @@ func InstallView(ctx *Context, doc any) (*View, error) {
 		return Get(ctx, src), nil
 	}
 	for _, doc := range exprDocs {
-		if _, err := viewEvalExpr(doc.expr, readBare, nil); err != nil {
+		if _, err := viewEval(doc.expr, readBare, nil); err != nil {
 			return nil, fmt.Errorf("%s: %w", doc.key, err)
 		}
 	}
@@ -254,7 +254,7 @@ func InstallView(ctx *Context, doc any) (*View, error) {
 		expr := doc.expr
 		key := doc.key
 		exprs[key] = NewComputed(ctx, func(c *Compute) viewValue {
-			value, err := viewEvalExpr(expr, func(sid string) (viewValue, error) {
+			value, err := viewEval(expr, func(sid string) (viewValue, error) {
 				src := signals[sid]
 				if src == nil {
 					return viewValue{}, fmt.Errorf("unknown signal `%s`", sid)
@@ -322,8 +322,11 @@ func (v *View) ExpressionsJSON() map[string]any {
 
 func (v *View) LayoutJSON() []any {
 	var out []any
-	var walk func(string)
-	walk = func(id string) {
+	// Explicit stacks here and below: a document nests as deep as it likes.
+	stack := []string{v.root}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		node := v.nodes[id]
 		children := make([]any, len(node.children))
 		for i, child := range node.children {
@@ -332,11 +335,10 @@ func (v *View) LayoutJSON() []any {
 		out = append(out, map[string]any{
 			"id": id, "role": node.role, "children": children, "flow": node.flow,
 		})
-		for _, child := range node.children {
-			walk(child)
+		for i := len(node.children) - 1; i >= 0; i-- {
+			stack = append(stack, node.children[i])
 		}
 	}
-	walk(v.root)
 	return out
 }
 
@@ -380,69 +382,69 @@ func (v *View) DispatchJSON(node, event string, value any) ([]any, error) {
 	return trace, nil
 }
 
-func (v *View) exec(effect any, trace *[]any) error {
-	obj, err := viewMap(effect, "effect")
-	if err != nil {
-		return err
-	}
-	op, _ := obj["op"].(string)
-	args, _ := obj["args"].([]any)
-	switch op {
-	case "set":
-		if len(args) != 2 {
-			return fmt.Errorf("set takes a signal id and a value")
-		}
-		sid, _ := args[0].(string)
-		src := v.signals[sid]
-		if src == nil {
-			return fmt.Errorf("unknown signal `%s`", sid)
-		}
-		value, err := v.evalArg(args[1])
+func (v *View) exec(root any, trace *[]any) error {
+	stack := []any{root}
+	for len(stack) > 0 {
+		effect := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		obj, err := viewMap(effect, "effect")
 		if err != nil {
 			return err
 		}
-		src.Set(value)
-		*trace = append(*trace, map[string]any{"op": "set", "signal": sid, "value": value.any()})
-		return nil
-	case "send":
-		if v.chart == nil {
-			return fmt.Errorf("send requires a chart")
-		}
-		if len(args) != 1 && len(args) != 2 {
-			return fmt.Errorf("send takes an event name and an optional payload")
-		}
-		name, _ := args[0].(string)
-		record := map[string]any{"op": "send", "event": name}
-		if len(args) == 2 {
-			payload, err := v.evalArg(args[1])
+		op, _ := obj["op"].(string)
+		args, _ := obj["args"].([]any)
+		switch op {
+		case "set":
+			if len(args) != 2 {
+				return fmt.Errorf("set takes a signal id and a value")
+			}
+			sid, _ := args[0].(string)
+			src := v.signals[sid]
+			if src == nil {
+				return fmt.Errorf("unknown signal `%s`", sid)
+			}
+			value, err := viewEval(args[1], v.read, v.payload)
 			if err != nil {
 				return err
 			}
-			record["payload"] = payload.any()
-		}
-		v.chart.Send(name, map[string]bool{})
-		*trace = append(*trace, record)
-		return nil
-	case "batch":
-		if len(args) == 0 {
-			return fmt.Errorf("batch takes one or more effects")
-		}
-		for _, nested := range args {
-			if err := v.exec(nested, trace); err != nil {
-				return err
+			src.Set(value)
+			*trace = append(*trace, map[string]any{"op": "set", "signal": sid, "value": value.any()})
+		case "send":
+			if v.chart == nil {
+				return fmt.Errorf("send requires a chart")
 			}
+			if len(args) != 1 && len(args) != 2 {
+				return fmt.Errorf("send takes an event name and an optional payload")
+			}
+			name, _ := args[0].(string)
+			record := map[string]any{"op": "send", "event": name}
+			if len(args) == 2 {
+				payload, err := viewEval(args[1], v.read, v.payload)
+				if err != nil {
+					return err
+				}
+				record["payload"] = payload.any()
+			}
+			v.chart.Send(name, map[string]bool{})
+			*trace = append(*trace, record)
+		case "batch":
+			if len(args) == 0 {
+				return fmt.Errorf("batch takes one or more effects")
+			}
+			stack = viewPushReversed(stack, args)
+		default:
+			return fmt.Errorf("unknown effect op `%s`", op)
 		}
-		return nil
-	default:
-		return fmt.Errorf("unknown effect op `%s`", op)
 	}
+	return nil
 }
 
-func (v *View) evalArg(value any) (viewValue, error) {
-	if _, ok := value.(map[string]any); ok {
-		return viewEvalExpr(value, v.read, v.payload)
+// viewPushReversed pushes items so that the first one comes off first.
+func viewPushReversed(stack, items []any) []any {
+	for i := len(items) - 1; i >= 0; i-- {
+		stack = append(stack, items[i])
 	}
-	return viewLiteral(value)
+	return stack
 }
 
 func (v *View) read(sid string) (viewValue, error) {
@@ -460,148 +462,185 @@ type viewExprDoc struct {
 
 type viewRead func(string) (viewValue, error)
 
-func viewEvalExpr(expr any, read viewRead, payload *viewValue) (viewValue, error) {
-	obj, err := viewMap(expr, "expression")
-	if err != nil {
-		return viewValue{}, err
+// viewPending is an operation that waits for the value of one of its arguments.
+type viewPending struct {
+	op   string // the expression op, or the name of the call
+	args []any
+	next int
+	sum  int64
+	left viewValue
+	text strings.Builder
+}
+
+// viewEval evaluates an expression or a literal. Expressions nest as deep as
+// their document, so the operations that wait for an argument are on a stack.
+func viewEval(value any, read viewRead, payload *viewValue) (viewValue, error) {
+	var waiting []*viewPending
+	for {
+		result, pending, err := viewEvalStart(value, read, payload)
+		if err != nil {
+			return viewValue{}, err
+		}
+		if pending != nil {
+			waiting = append(waiting, pending)
+			value = pending.args[pending.next]
+			pending.next++
+			continue
+		}
+		for {
+			if len(waiting) == 0 {
+				return result, nil
+			}
+			top := waiting[len(waiting)-1]
+			done, err := top.accept(&result)
+			if err != nil {
+				return viewValue{}, err
+			}
+			if !done {
+				value = top.args[top.next]
+				top.next++
+				break
+			}
+			waiting = waiting[:len(waiting)-1]
+			if top.op == "if" {
+				// The chosen branch takes the place of the `if`.
+				value = top.args[2]
+				if result.b {
+					value = top.args[1]
+				}
+				break
+			}
+		}
+	}
+}
+
+// viewEvalStart returns the value of a literal or of an operation without
+// arguments to evaluate, and otherwise the operation, which has at least one.
+func viewEvalStart(value any, read viewRead, payload *viewValue) (viewValue, *viewPending, error) {
+	fail := func(format string, args ...any) (viewValue, *viewPending, error) {
+		return viewValue{}, nil, fmt.Errorf(format, args...)
+	}
+	obj, ok := value.(map[string]any)
+	if !ok {
+		literal, err := viewLiteral(value)
+		return literal, nil, err
 	}
 	op, _ := obj["op"].(string)
 	args, _ := obj["args"].([]any)
 	switch op {
 	case "lit":
 		if len(args) != 1 {
-			return viewValue{}, fmt.Errorf("lit takes one literal")
+			return fail("lit takes one literal")
 		}
-		return viewLiteral(args[0])
+		literal, err := viewLiteral(args[0])
+		return literal, nil, err
 	case "ref":
 		if len(args) != 1 {
-			return viewValue{}, fmt.Errorf("ref takes one signal id")
+			return fail("ref takes one signal id")
 		}
 		sid, _ := args[0].(string)
-		return read(sid)
+		signal, err := read(sid)
+		return signal, nil, err
 	case "call":
-		return viewEvalCall(args, read, payload)
+		if len(args) == 0 {
+			return fail("call takes a name")
+		}
+		name, _ := args[0].(string)
+		rest := args[1:]
+		switch name {
+		case "event":
+			if len(rest) != 0 {
+				return fail("event takes no arguments")
+			}
+			if payload == nil {
+				return fail("event is illegal outside an effect")
+			}
+			return *payload, nil, nil
+		case "not":
+			if len(rest) != 1 {
+				return fail("not takes one boolean")
+			}
+		case "add":
+			if len(rest) < 2 {
+				return fail("add takes two or more integers")
+			}
+		case "len":
+			if len(rest) != 1 {
+				return fail("len takes one string")
+			}
+		default:
+			return fail("unknown call `%s`", name)
+		}
+		return viewValue{}, &viewPending{op: name, args: rest}, nil
 	case "if":
 		if len(args) != 3 {
-			return viewValue{}, fmt.Errorf("if takes three arguments")
+			return fail("if takes three arguments")
 		}
-		cond, err := viewEvalArg(args[0], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
-		if cond.k != viewBool {
-			return viewValue{}, fmt.Errorf("if condition must be a boolean")
-		}
-		if cond.b {
-			return viewEvalArg(args[1], read, payload)
-		}
-		return viewEvalArg(args[2], read, payload)
 	case "eq":
 		if len(args) != 2 {
-			return viewValue{}, fmt.Errorf("eq takes two arguments")
+			return fail("eq takes two arguments")
 		}
-		left, err := viewEvalArg(args[0], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
-		right, err := viewEvalArg(args[1], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
-		return viewValue{k: viewBool, b: left == right}, nil
 	case "concat":
-		var b strings.Builder
-		for _, arg := range args {
-			value, err := viewEvalArg(arg, read, payload)
-			if err != nil {
-				return viewValue{}, err
-			}
-			b.WriteString(viewStringify(value))
+		if len(args) == 0 {
+			return viewValue{k: viewStr}, nil, nil
 		}
-		return viewValue{k: viewStr, s: b.String()}, nil
 	case "trim":
 		if len(args) != 1 {
-			return viewValue{}, fmt.Errorf("trim takes one value")
+			return fail("trim takes one value")
 		}
-		value, err := viewEvalArg(args[0], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
-		return viewValue{k: viewStr, s: strings.TrimFunc(viewStringify(value), unicode.IsSpace)}, nil
 	default:
-		return viewValue{}, fmt.Errorf("unknown expression op `%s`", op)
+		return fail("unknown expression op `%s`", op)
 	}
+	return viewValue{}, &viewPending{op: op, args: args}, nil
 }
 
-func viewEvalCall(args []any, read viewRead, payload *viewValue) (viewValue, error) {
-	if len(args) == 0 {
-		return viewValue{}, fmt.Errorf("call takes a name")
-	}
-	name, _ := args[0].(string)
-	rest := args[1:]
-	switch name {
-	case "event":
-		if len(rest) != 0 {
-			return viewValue{}, fmt.Errorf("event takes no arguments")
-		}
-		if payload == nil {
-			return viewValue{}, fmt.Errorf("event is illegal outside an effect")
-		}
-		return *payload, nil
-	case "not":
-		if len(rest) != 1 {
-			return viewValue{}, fmt.Errorf("not takes one boolean")
-		}
-		value, err := viewEvalArg(rest[0], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
+// accept takes the value of the latest argument. When no more arguments are
+// needed it replaces it with the result; for `if` that is the condition.
+func (p *viewPending) accept(value *viewValue) (bool, error) {
+	switch p.op {
+	case "if":
 		if value.k != viewBool {
-			return viewValue{}, fmt.Errorf("not expects a boolean")
+			return false, fmt.Errorf("if condition must be a boolean")
 		}
-		return viewValue{k: viewBool, b: !value.b}, nil
+	case "eq":
+		if p.next < len(p.args) {
+			p.left = *value
+			return false, nil
+		}
+		*value = viewValue{k: viewBool, b: p.left == *value}
+	case "concat":
+		p.text.WriteString(viewStringify(*value))
+		if p.next < len(p.args) {
+			return false, nil
+		}
+		*value = viewValue{k: viewStr, s: p.text.String()}
+	case "trim":
+		*value = viewValue{k: viewStr, s: strings.TrimFunc(viewStringify(*value), unicode.IsSpace)}
+	case "not":
+		if value.k != viewBool {
+			return false, fmt.Errorf("not expects a boolean")
+		}
+		*value = viewValue{k: viewBool, b: !value.b}
 	case "add":
-		if len(rest) < 2 {
-			return viewValue{}, fmt.Errorf("add takes two or more integers")
+		if value.k != viewInt {
+			return false, fmt.Errorf("add expects integers")
 		}
-		var sum int64
-		for _, arg := range rest {
-			value, err := viewEvalArg(arg, read, payload)
-			if err != nil {
-				return viewValue{}, err
-			}
-			if value.k != viewInt {
-				return viewValue{}, fmt.Errorf("add expects integers")
-			}
-			next := sum + value.n
-			if (value.n > 0 && next < sum) || (value.n < 0 && next > sum) {
-				return viewValue{}, fmt.Errorf("add overflow")
-			}
-			sum = next
+		next := p.sum + value.n
+		if (value.n > 0 && next < p.sum) || (value.n < 0 && next > p.sum) {
+			return false, fmt.Errorf("add overflow")
 		}
-		return viewValue{k: viewInt, n: sum}, nil
+		p.sum = next
+		if p.next < len(p.args) {
+			return false, nil
+		}
+		*value = viewValue{k: viewInt, n: p.sum}
 	case "len":
-		if len(rest) != 1 {
-			return viewValue{}, fmt.Errorf("len takes one string")
-		}
-		value, err := viewEvalArg(rest[0], read, payload)
-		if err != nil {
-			return viewValue{}, err
-		}
 		if value.k != viewStr {
-			return viewValue{}, fmt.Errorf("len expects a string")
+			return false, fmt.Errorf("len expects a string")
 		}
-		return viewValue{k: viewInt, n: int64(len([]rune(value.s)))}, nil
-	default:
-		return viewValue{}, fmt.Errorf("unknown call `%s`", name)
+		*value = viewValue{k: viewInt, n: int64(len([]rune(value.s)))}
 	}
-}
-
-func viewEvalArg(value any, read viewRead, payload *viewValue) (viewValue, error) {
-	if _, ok := value.(map[string]any); ok {
-		return viewEvalExpr(value, read, payload)
-	}
-	return viewLiteral(value)
+	return true, nil
 }
 
 func viewStringify(value viewValue) string {
@@ -648,128 +687,129 @@ func viewLiteral(value any) (viewValue, error) {
 	}
 }
 
-func viewValidateEffect(effect any, signals map[string]struct{}, hasChart bool) error {
-	obj, err := viewMap(effect, "effect")
-	if err != nil {
-		return err
-	}
-	if err := viewAllow(obj, "effect", "op", "args"); err != nil {
-		return err
-	}
-	op, _ := obj["op"].(string)
-	if _, ok := viewEffOps[op]; !ok {
-		return fmt.Errorf("unknown effect op `%s`", op)
-	}
-	args, ok := obj["args"].([]any)
-	if !ok {
-		return fmt.Errorf("effect args must be an array")
-	}
-	switch op {
-	case "set":
-		if len(args) != 2 {
-			return fmt.Errorf("set takes a signal id and a value")
+func viewValidateEffect(root any, signals map[string]struct{}, hasChart bool) error {
+	stack := []any{root}
+	for len(stack) > 0 {
+		effect := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		obj, err := viewMap(effect, "effect")
+		if err != nil {
+			return err
 		}
-		sid, ok := args[0].(string)
+		if err := viewAllow(obj, "effect", "op", "args"); err != nil {
+			return err
+		}
+		op, _ := obj["op"].(string)
+		if _, ok := viewEffOps[op]; !ok {
+			return fmt.Errorf("unknown effect op `%s`", op)
+		}
+		args, ok := obj["args"].([]any)
 		if !ok {
-			return fmt.Errorf("set signal id must be a string")
+			return fmt.Errorf("effect args must be an array")
 		}
-		if _, ok := signals[sid]; !ok {
-			return fmt.Errorf("unknown signal `%s`", sid)
-		}
-		return viewValidateArg(args[1], signals, true)
-	case "send":
-		if !hasChart {
-			return fmt.Errorf("send requires a chart")
-		}
-		if (len(args) != 1 && len(args) != 2) || !isString(args[0]) {
-			return fmt.Errorf("send takes an event name and an optional payload")
-		}
-		if len(args) == 2 {
-			return viewValidateArg(args[1], signals, true)
-		}
-		return nil
-	case "batch":
-		if len(args) == 0 {
-			return fmt.Errorf("batch takes one or more effects")
-		}
-		for _, nested := range args {
-			if err := viewValidateEffect(nested, signals, hasChart); err != nil {
+		switch op {
+		case "set":
+			if len(args) != 2 {
+				return fmt.Errorf("set takes a signal id and a value")
+			}
+			sid, ok := args[0].(string)
+			if !ok {
+				return fmt.Errorf("set signal id must be a string")
+			}
+			if _, ok := signals[sid]; !ok {
+				return fmt.Errorf("unknown signal `%s`", sid)
+			}
+			if err := viewValidate(args[1], signals, true); err != nil {
 				return err
 			}
-		}
-		return nil
-	default:
-		return fmt.Errorf("unknown effect op `%s`", op)
-	}
-}
-
-func viewValidateArg(value any, signals map[string]struct{}, inEffect bool) error {
-	if _, ok := value.(map[string]any); ok {
-		return viewValidateExpr(value, signals, inEffect)
-	}
-	_, err := viewLiteral(value)
-	return err
-}
-
-func viewValidateExpr(expr any, signals map[string]struct{}, inEffect bool) error {
-	obj, err := viewMap(expr, "expression")
-	if err != nil {
-		return err
-	}
-	if err := viewAllow(obj, "expression", "op", "args"); err != nil {
-		return err
-	}
-	op, _ := obj["op"].(string)
-	if _, ok := viewExprOps[op]; !ok {
-		return fmt.Errorf("unknown expression op `%s`", op)
-	}
-	args, ok := obj["args"].([]any)
-	if !ok {
-		return fmt.Errorf("expression args must be an array")
-	}
-	switch op {
-	case "lit":
-		if len(args) != 1 {
-			return fmt.Errorf("lit takes one literal")
-		}
-		_, err := viewLiteral(args[0])
-		return err
-	case "ref":
-		if len(args) != 1 || !isString(args[0]) {
-			return fmt.Errorf("ref takes one signal id")
-		}
-		if _, ok := signals[args[0].(string)]; !ok {
-			return fmt.Errorf("unknown signal `%s`", args[0])
-		}
-		return nil
-	case "call":
-		return viewValidateCall(args, signals, inEffect)
-	case "if":
-		if len(args) != 3 {
-			return fmt.Errorf("if takes three arguments")
-		}
-	case "eq":
-		if len(args) != 2 {
-			return fmt.Errorf("eq takes two arguments")
-		}
-	case "concat":
-	case "trim":
-		if len(args) != 1 {
-			return fmt.Errorf("trim takes one value")
-		}
-	}
-	if op == "call" {
-		return nil
-	}
-	for _, arg := range args {
-		if err := viewValidateArg(arg, signals, inEffect); err != nil {
-			return err
+		case "send":
+			if !hasChart {
+				return fmt.Errorf("send requires a chart")
+			}
+			if (len(args) != 1 && len(args) != 2) || !isString(args[0]) {
+				return fmt.Errorf("send takes an event name and an optional payload")
+			}
+			if len(args) == 2 {
+				if err := viewValidate(args[1], signals, true); err != nil {
+					return err
+				}
+			}
+		case "batch":
+			if len(args) == 0 {
+				return fmt.Errorf("batch takes one or more effects")
+			}
+			stack = viewPushReversed(stack, args)
 		}
 	}
 	return nil
 }
 
-func viewValidateCall(args []any, signals map[string]struct{}, inEffect bool) error {
+// viewValidate validates an expression or a literal, in document order.
+func viewValidate(root any, signals map[string]struct{}, inEffect bool) error {
+	stack := []any{root}
+	for len(stack) > 0 {
+		expr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		obj, ok := expr.(map[string]any)
+		if !ok {
+			if _, err := viewLiteral(expr); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := viewAllow(obj, "expression", "op", "args"); err != nil {
+			return err
+		}
+		op, _ := obj["op"].(string)
+		if _, ok := viewExprOps[op]; !ok {
+			return fmt.Errorf("unknown expression op `%s`", op)
+		}
+		args, ok := obj["args"].([]any)
+		if !ok {
+			return fmt.Errorf("expression args must be an array")
+		}
+		switch op {
+		case "lit":
+			if len(args) != 1 {
+				return fmt.Errorf("lit takes one literal")
+			}
+			if _, err := viewLiteral(args[0]); err != nil {
+				return err
+			}
+			continue
+		case "ref":
+			if len(args) != 1 || !isString(args[0]) {
+				return fmt.Errorf("ref takes one signal id")
+			}
+			if _, ok := signals[args[0].(string)]; !ok {
+				return fmt.Errorf("unknown signal `%s`", args[0])
+			}
+			continue
+		case "call":
+			if err := viewValidateCall(args, inEffect); err != nil {
+				return err
+			}
+			args = args[1:]
+		case "if":
+			if len(args) != 3 {
+				return fmt.Errorf("if takes three arguments")
+			}
+		case "eq":
+			if len(args) != 2 {
+				return fmt.Errorf("eq takes two arguments")
+			}
+		case "trim":
+			if len(args) != 1 {
+				return fmt.Errorf("trim takes one value")
+			}
+		}
+		stack = viewPushReversed(stack, args)
+	}
+	return nil
+}
+
+// viewValidateCall validates a call apart from its arguments.
+func viewValidateCall(args []any, inEffect bool) error {
 	if len(args) == 0 || !isString(args[0]) {
 		return fmt.Errorf("call takes a name")
 	}
@@ -800,11 +840,6 @@ func viewValidateCall(args []any, signals map[string]struct{}, inEffect bool) er
 			return fmt.Errorf("len takes one string")
 		}
 	}
-	for _, arg := range rest {
-		if err := viewValidateArg(arg, signals, inEffect); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -813,7 +848,7 @@ func viewStandingText(value any, signals map[string]struct{}) (any, error) {
 		return map[string]any{"op": "lit", "args": []any{text}}, nil
 	}
 	if _, ok := value.(map[string]any); ok {
-		if err := viewValidateExpr(value, signals, false); err != nil {
+		if err := viewValidate(value, signals, false); err != nil {
 			return nil, err
 		}
 		return value, nil
@@ -826,7 +861,7 @@ func viewStandingFlag(field string, value any, signals map[string]struct{}) (any
 		return map[string]any{"op": "lit", "args": []any{value}}, nil
 	}
 	if _, ok := value.(map[string]any); ok {
-		if err := viewValidateExpr(value, signals, false); err != nil {
+		if err := viewValidate(value, signals, false); err != nil {
 			return nil, err
 		}
 		return value, nil
@@ -893,31 +928,44 @@ func viewLayout(nid string, value any) (any, error) {
 }
 
 func viewCheckTree(root string, nodes map[string]*viewNode) error {
-	stack := map[string]struct{}{}
+	type visit struct {
+		id   string
+		next int // index of the next child
+	}
+	open := map[string]struct{}{}
 	done := map[string]struct{}{}
-	var walk func(string) error
-	walk = func(id string) error {
-		if _, ok := stack[id]; ok {
+	var path []visit
+	enter := func(id string) error {
+		if _, ok := open[id]; ok {
 			return fmt.Errorf("children cycle at `%s`", id)
 		}
 		if _, ok := done[id]; ok {
 			return fmt.Errorf("node `%s` has more than one parent", id)
 		}
-		stack[id] = struct{}{}
-		for _, child := range nodes[id].children {
-			if _, ok := nodes[child]; !ok {
-				return fmt.Errorf("children name unknown node `%s`", child)
-			}
-			if err := walk(child); err != nil {
-				return err
-			}
-		}
-		delete(stack, id)
-		done[id] = struct{}{}
+		open[id] = struct{}{}
+		path = append(path, visit{id: id})
 		return nil
 	}
-	if err := walk(root); err != nil {
+	if err := enter(root); err != nil {
 		return err
+	}
+	for len(path) > 0 {
+		top := &path[len(path)-1]
+		children := nodes[top.id].children
+		if top.next == len(children) {
+			delete(open, top.id)
+			done[top.id] = struct{}{}
+			path = path[:len(path)-1]
+			continue
+		}
+		child := children[top.next]
+		top.next++
+		if _, ok := nodes[child]; !ok {
+			return fmt.Errorf("children name unknown node `%s`", child)
+		}
+		if err := enter(child); err != nil {
+			return err
+		}
 	}
 	if len(done) != len(nodes) {
 		return fmt.Errorf("a node is not reachable from root")
