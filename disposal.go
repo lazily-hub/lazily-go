@@ -259,8 +259,9 @@ func (c *Source[T]) TryGet() (T, error) {
 // scope has to be a call. Close is that call, named for `defer scope.Close()` —
 // the Go idiom that already means "this ends when the enclosing function does",
 // which is precisely Rust's Drop timing expressed in the language Go actually
-// has. It returns nothing: teardown cannot fail, and an error return would make
-// every `defer scope.Close()` an unchecked-error lint. Context.WithScope wraps
+// has. It returns nothing: only an effect cleanup can fail, by a panic, and an
+// error return would make every `defer scope.Close()` an unchecked-error lint.
+// Context.WithScope wraps
 // the same thing as a callback for the common lexical case.
 //
 // Grouping bounds *teardown*, not visibility: a scoped node reads unscoped or
@@ -318,11 +319,25 @@ func (s *TeardownScope) Disarm() { s.owned = nil }
 // graph state alone is order independent. It also keeps a scope from
 // transiently dangling inside itself, since dependents go before what they
 // read.
+//
+// A cleanup that panics does not stop the teardown. Its panic leaves Close when
+// all nodes are gone; of several panics, the first.
 func (s *TeardownScope) Close() {
 	owned := s.owned
 	s.owned = nil
 	s.closed = true
-	for i := len(owned) - 1; i >= 0; i-- {
+	i := len(owned) - 1
+	// Members are left here only when a cleanup panicked or ended the goroutine.
+	// The first panic is not recovered, so it keeps its stack trace.
+	defer func() {
+		for i--; i >= 0; i-- {
+			func() {
+				defer func() { _ = recover() }()
+				s.ctx.disposeNode(owned[i])
+			}()
+		}
+	}()
+	for ; i >= 0; i-- {
 		s.ctx.disposeNode(owned[i])
 	}
 }
