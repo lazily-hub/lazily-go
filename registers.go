@@ -11,17 +11,24 @@ package lazily
 // lazily-rs src/registers.rs. Conforms to lazily-spec protocol.md § Distributed
 // and cell-model.md. Merge is commutative, associative, and idempotent.
 
-import "strconv"
+import (
+	"maps"
+	"slices"
+	"strconv"
+)
 
-// MvRegister is a multi-value register. Concurrent writes surface as a set of
-// values; a write that observes all prior values collapses back to a singleton.
+// MvRegister is a multi-value register: concurrent writes are all kept, and a
+// write replaces the values it observed.
 //
-// stamps and values are kept index-parallel: entry i is the value written under
-// stamp i. HLC stamps are unique per event, so no de-duplication of stamps is
-// required on write.
+// stamps and values are index-parallel: entry i is the value written under
+// stamp i. The stamps of one peer must increase from write to write, as Hlc
+// ensures.
 type MvRegister[V any] struct {
 	stamps []HlcStamp
 	values []V
+	// seen is the greatest stamp per peer that this replica has held, live or
+	// replaced. It tells a value that was replaced here from one that is new.
+	seen map[PeerId]HlcStamp
 }
 
 // NewMvRegister creates an empty multi-value register.
@@ -37,46 +44,43 @@ func (r *MvRegister[V]) Values() []V {
 	return out
 }
 
-// Write adds value under stamp. If observedStamps covers every current stamp,
-// the register collapses to the singleton being written. A nil observedStamps
-// means the write observed nothing prior.
+// Write adds value under stamp and replaces the values whose stamps are in
+// observedStamps. The others were written concurrently and stay. A nil
+// observedStamps means the write observed nothing prior.
 func (r *MvRegister[V]) Write(value V, stamp HlcStamp, observedStamps map[HlcStamp]struct{}) {
-	if observedStamps != nil && containsAllStamps(observedStamps, r.stamps) {
-		r.stamps = nil
-		r.values = nil
-	} else if len(r.stamps) > 0 {
-		// Collect the stamps this write did NOT observe (concurrent). If it
-		// observed everything, collapse.
-		concurrent := 0
-		for _, s := range r.stamps {
-			if observedStamps == nil {
-				concurrent++
-				continue
-			}
-			if _, ok := observedStamps[s]; !ok {
-				concurrent++
-			}
-		}
-		if concurrent == 0 {
-			r.stamps = nil
-			r.values = nil
-		}
-	}
+	r.keep(func(held HlcStamp) bool {
+		_, observed := observedStamps[held]
+		return !observed && held != stamp
+	})
 	r.stamps = append(r.stamps, stamp)
 	r.values = append(r.values, value)
+	r.see(stamp)
 }
 
-// Merge folds another MV register into this one (state-based, idempotent).
-func (r *MvRegister[V]) Merge(other *MvRegister[V]) {
+// Merge folds another MV register into this one (state-based, idempotent). A
+// value that either side has replaced is dropped. Returns whether the values
+// held here changed.
+func (r *MvRegister[V]) Merge(other *MvRegister[V]) bool {
+	changed := r.keep(func(held HlcStamp) bool {
+		return !other.hasSeen(held) || other.containsStamp(held)
+	})
 	for i, stamp := range other.stamps {
-		if !r.containsStamp(stamp) {
+		// A stamp seen here is still held or was replaced. Two entries of one
+		// peer can be new at once, so seen is updated after the loop.
+		if !r.hasSeen(stamp) {
 			r.stamps = append(r.stamps, stamp)
 			r.values = append(r.values, other.values[i])
+			changed = true
 		}
 	}
+	for _, stamp := range other.seen {
+		r.see(stamp)
+	}
+	return changed
 }
 
-// ObservedStamps returns a copy of the stamps observed by this register.
+// ObservedStamps returns the stamps of the current values: what a write that
+// replaces them all has observed. The returned map is a copy.
 func (r *MvRegister[V]) ObservedStamps() map[HlcStamp]struct{} {
 	out := make(map[HlcStamp]struct{}, len(r.stamps))
 	for _, s := range r.stamps {
@@ -87,32 +91,46 @@ func (r *MvRegister[V]) ObservedStamps() map[HlcStamp]struct{} {
 
 // Copy returns a deep copy of the register.
 func (r *MvRegister[V]) Copy() *MvRegister[V] {
-	c := &MvRegister[V]{
-		stamps: make([]HlcStamp, len(r.stamps)),
-		values: make([]V, len(r.values)),
+	return &MvRegister[V]{
+		stamps: slices.Clone(r.stamps),
+		values: slices.Clone(r.values),
+		seen:   maps.Clone(r.seen),
 	}
-	copy(c.stamps, r.stamps)
-	copy(c.values, r.values)
-	return c
+}
+
+// keep drops the entries whose stamp fails want and returns whether it dropped
+// any.
+func (r *MvRegister[V]) keep(want func(HlcStamp) bool) bool {
+	var stamps []HlcStamp
+	var values []V
+	for i, s := range r.stamps {
+		if want(s) {
+			stamps = append(stamps, s)
+			values = append(values, r.values[i])
+		}
+	}
+	dropped := len(stamps) < len(r.stamps)
+	r.stamps, r.values = stamps, values
+	return dropped
 }
 
 func (r *MvRegister[V]) containsStamp(stamp HlcStamp) bool {
-	for _, s := range r.stamps {
-		if s == stamp {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(r.stamps, stamp)
 }
 
-// containsAllStamps reports whether observed contains every stamp in want.
-func containsAllStamps(observed map[HlcStamp]struct{}, want []HlcStamp) bool {
-	for _, s := range want {
-		if _, ok := observed[s]; !ok {
-			return false
-		}
+func (r *MvRegister[V]) hasSeen(stamp HlcStamp) bool {
+	seen, ok := r.seen[stamp.Peer]
+	return ok && seen.GreaterEqual(stamp)
+}
+
+func (r *MvRegister[V]) see(stamp HlcStamp) {
+	if r.hasSeen(stamp) {
+		return
 	}
-	return true
+	if r.seen == nil {
+		r.seen = map[PeerId]HlcStamp{}
+	}
+	r.seen[stamp.Peer] = stamp
 }
 
 // PnCounter is a positive-negative counter (state-based CvRDT). Each peer owns
@@ -165,7 +183,9 @@ func (c *PnCounter) Value() int64 {
 }
 
 // Merge folds another PN counter in via component-wise max (idempotent).
-func (c *PnCounter) Merge(other *PnCounter) {
+// Returns whether the value changed.
+func (c *PnCounter) Merge(other *PnCounter) bool {
+	before := c.Value()
 	for peer, v := range other.positive {
 		if v > c.positive[peer] {
 			c.positive[peer] = v
@@ -176,6 +196,7 @@ func (c *PnCounter) Merge(other *PnCounter) {
 			c.negative[peer] = v
 		}
 	}
+	return c.Value() != before
 }
 
 // ToWire renders the counter to its spec wire form: positive/negative maps keyed
@@ -196,15 +217,16 @@ func (c *PnCounter) ToWire() map[string]any {
 }
 
 // Copy returns a deep copy of the counter.
-func (c *PnCounter) Copy() *PnCounter {
-	cp := NewPnCounter(c.peer)
-	for peer, v := range c.positive {
-		cp.positive[peer] = v
+func (c *PnCounter) Copy() *PnCounter { return c.Fork(c.peer) }
+
+// Fork returns a deep copy that counts under its own peer. Two replicas that
+// count under one peer lose tallies when they merge.
+func (c *PnCounter) Fork(peer PeerId) *PnCounter {
+	return &PnCounter{
+		peer:     peer,
+		positive: maps.Clone(c.positive),
+		negative: maps.Clone(c.negative),
 	}
-	for peer, v := range c.negative {
-		cp.negative[peer] = v
-	}
-	return cp
 }
 
 // CellCrdt is a reactive cell whose value is resolved by merging concurrent

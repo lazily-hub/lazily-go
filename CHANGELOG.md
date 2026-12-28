@@ -8,6 +8,10 @@ All notable changes to lazily-go are documented here. This project adheres to
 
 ### Fixed
 
+- `MvRegister.Merge` brought back values that the other replica had already
+  replaced, and a write that observed only some of the values replaced none.
+  `MvRegister.Merge` and `PnCounter.Merge` now return whether the value changed.
+  `PnCounter.Fork` gives a replica its own peer.
 - A computed could keep a stale value, and an effect could miss a change, when
   refreshing one dependency also recomputed another one. With `parity = s % 2`,
   `sum = (parity + s) % 2` and a computed that reads both, writing 3 over 0 left

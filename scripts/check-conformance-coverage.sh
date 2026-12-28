@@ -73,10 +73,6 @@ KNOWN_UNCOVERED=(
   "durable-owner/inbox_outbox_deduplication.json"
   "durable-owner/ordered_replay.json"
   "durable-owner/projection_fingerprint.json"
-  # Register CRDTs (LWW / MV / PnCounter + the CellCrdt projection bit) are
-  # implemented here, but this binding has no canonical replay for the new
-  # registers corpus yet; the Registers coverage row is `~` until it does.
-  "collections/registers_convergence.json"
   # Experimental protobuf-v1 generation is piloted in Rust/Kotlin/TypeScript;
   # Go must negotiate the capability before replaying this typed trace.
   "protobuf/graph_boundary_traces.json"
