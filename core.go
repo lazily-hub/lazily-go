@@ -204,7 +204,9 @@ func (b *reactiveBase) invalidate() {
 // already reached by the write's own cascade — a node only becomes stale
 // through that cascade — so re-scheduling it would run an effect a second time
 // merely because one of its dependencies happened to recompute while the
-// effect itself was mid-flush.
+// effect itself was mid-flush. An effect that is still waiting for its run
+// learns that its dependency changed, because the check before that run finds
+// the dependency cached.
 func (b *reactiveBase) markDependents(scheduleEffects bool) {
 	if len(b.dependents) == 0 {
 		return
@@ -233,6 +235,8 @@ func markCone(stack []markEntry, scheduleEffects bool) {
 			// deliberately not), never marked, and never descended through.
 			if scheduleEffects {
 				eff.markStale(entry.force)
+			} else if entry.force {
+				eff.noteDependencyChanged()
 			}
 			continue
 		}
@@ -748,12 +752,13 @@ func (c *Context) flushEffects() {
 		delete(c.scheduledEffects, e)
 		force := e.forceRun
 		e.forceRun = false
-		if !force && e.active && !e.dependenciesChanged() {
+		if !force && e.active && !e.dependenciesChanged() && !e.forceRun {
 			// Every dependency recomputed to an equal value (a Memo guard
 			// upstream suppressed the change), so there is nothing new to
 			// react to.
 			continue
 		}
+		e.forceRun = false
 		// The bound is on ITERATIONS, not re-entry depth. A nested flushEffects
 		// returns at the guard above, so depth is pinned at 1 by construction
 		// and a depth bound would never fire — a scheduler-closed feedback loop
@@ -914,7 +919,10 @@ func (s *Computed[T]) beginCheck() bool {
 // whether its value changed.
 func (s *Computed[T]) endCheck(dependencyChanged bool) bool {
 	s.refreshing = false
-	if !dependencyChanged {
+	// Read forceRecompute only now. Refreshing one dependency can recompute
+	// another one, which is then found cached and reports no change; its change
+	// is recorded here alone.
+	if !dependencyChanged && !s.forceRecompute {
 		// Nothing upstream moved: the cached value is still correct.
 		s.markClean()
 		return false
@@ -1278,6 +1286,8 @@ type Effect struct {
 	// an unchanged value, it does not rerun. That is how the equality guard
 	// reaches effects, and it mirrors lazily-rs's EffectNode.force_run.
 	forceRun bool
+	// checking is set while dependenciesChanged runs.
+	checking bool
 }
 
 // NewEffect creates and immediately runs a side-effect observer whose body
@@ -1343,6 +1353,14 @@ func (e *Effect) markStale(force bool) {
 	e.ctx.scheduleEffect(e)
 }
 
+// noteDependencyChanged records that a dependency got a new value while this
+// effect was scheduled or was being checked.
+func (e *Effect) noteDependencyChanged() {
+	if _, scheduled := e.ctx.scheduledEffects[e]; scheduled || e.checking {
+		e.forceRun = true
+	}
+}
+
 // dependenciesChanged refreshes every node this effect read on its last run and
 // reports whether any of them produced a different value. Used at flush time to
 // decide whether a transitively-scheduled effect actually needs to rerun.
@@ -1351,6 +1369,8 @@ func (e *Effect) dependenciesChanged() bool {
 	for d := range e.dependencies {
 		deps = append(deps, d)
 	}
+	e.checking = true
+	defer func() { e.checking = false }()
 	changed := false
 	for _, d := range deps {
 		if d.refresh() {

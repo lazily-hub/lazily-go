@@ -8,6 +8,11 @@ All notable changes to lazily-go are documented here. This project adheres to
 
 ### Fixed
 
+- A computed could keep a stale value, and an effect could miss a change, when
+  refreshing one dependency also recomputed another one. With `parity = s % 2`,
+  `sum = (parity + s) % 2` and a computed that reads both, writing 3 over 0 left
+  that computed at its old value, depending on map order. `Context` and
+  `ThreadSafeContext` were affected, `AsyncContext` was not.
 - `TextCrdt` reads text of any length. The order was computed with one call per
   character of a run, and a goroutine stack overflow ends the process. An op
   with the id `{0, 0}`, which stands for the document start, no longer recurses
