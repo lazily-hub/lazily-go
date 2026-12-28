@@ -709,90 +709,118 @@ func freezeSimValue(value any) (any, error) {
 	return cloned.Interface(), nil
 }
 
+// simCloneFrame is a container that is being copied into the settable dst. An
+// interface, a map key and a map value are copied into slot or key first: they
+// cannot be changed in place.
+type simCloneFrame struct {
+	src, dst  reflect.Value
+	at        int
+	refs      int // len(refs.open) before this container
+	iter      *reflect.MapIter
+	key, slot reflect.Value
+}
+
+// next returns the next part to copy and where it goes.
+func (f *simCloneFrame) next() (src, dst reflect.Value, more bool, err error) {
+	at := f.at
+	f.at++
+	switch f.src.Kind() {
+	case reflect.Interface:
+		if at == 0 {
+			f.slot = reflect.New(f.src.Elem().Type()).Elem()
+			return f.src.Elem(), f.slot, true, nil
+		}
+		f.dst.Set(f.slot)
+	case reflect.Pointer:
+		if at == 0 {
+			return f.src.Elem(), f.dst.Elem(), true, nil
+		}
+	case reflect.Slice, reflect.Array:
+		if at < f.src.Len() {
+			return f.src.Index(at), f.dst.Index(at), true, nil
+		}
+	case reflect.Map:
+		if at%2 == 1 {
+			f.slot = reflect.New(f.src.Type().Elem()).Elem()
+			return f.iter.Value(), f.slot, true, nil
+		}
+		if at > 0 {
+			f.dst.SetMapIndex(f.key, f.slot)
+		}
+		if f.iter.Next() {
+			f.key = reflect.New(f.src.Type().Key()).Elem()
+			return f.iter.Key(), f.key, true, nil
+		}
+	case reflect.Struct:
+		if at < f.src.NumField() {
+			if !f.dst.Field(at).CanSet() {
+				return src, dst, false, simErrorf("payload type %s has inaccessible fields", f.src.Type())
+			}
+			return f.src.Field(at), f.dst.Field(at), true, nil
+		}
+	}
+	return src, dst, false, nil
+}
+
+// cloneSimReflect copies a value of any depth; it keeps its own stack, because a
+// goroutine that outgrows its stack ends the process.
 func cloneSimReflect(src reflect.Value) (reflect.Value, error) {
 	if !src.IsValid() {
 		return src, nil
 	}
-	switch src.Kind() {
-	case reflect.Interface:
-		if src.IsNil() {
-			return reflect.Zero(src.Type()), nil
-		}
-		value, err := cloneSimReflect(src.Elem())
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		dst := reflect.New(src.Type()).Elem()
-		dst.Set(value)
-		return dst, nil
-	case reflect.Pointer:
-		if src.IsNil() {
-			return reflect.Zero(src.Type()), nil
-		}
-		value, err := cloneSimReflect(src.Elem())
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		dst := reflect.New(src.Type().Elem())
-		dst.Elem().Set(value)
-		return dst, nil
-	case reflect.Slice:
-		if src.IsNil() {
-			return reflect.Zero(src.Type()), nil
-		}
-		dst := reflect.MakeSlice(src.Type(), src.Len(), src.Len())
-		for i := 0; i < src.Len(); i++ {
-			value, err := cloneSimReflect(src.Index(i))
-			if err != nil {
-				return reflect.Value{}, err
+	var stack []simCloneFrame
+	var refs reflectPath
+	open := func(src, dst reflect.Value) error {
+		frame := simCloneFrame{src: src, dst: dst, refs: len(refs.open)}
+		switch src.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map:
+			if src.IsNil() {
+				return nil
 			}
-			dst.Index(i).Set(value)
-		}
-		return dst, nil
-	case reflect.Map:
-		if src.IsNil() {
-			return reflect.Zero(src.Type()), nil
-		}
-		dst := reflect.MakeMapWithSize(src.Type(), src.Len())
-		iter := src.MapRange()
-		for iter.Next() {
-			key, err := cloneSimReflect(iter.Key())
-			if err != nil {
-				return reflect.Value{}, err
+			if (src.Kind() == reflect.Pointer || src.Len() > 0) && !refs.enter(src) {
+				return simErrorf("payload type %s contains itself", src.Type())
 			}
-			value, err := cloneSimReflect(iter.Value())
-			if err != nil {
-				return reflect.Value{}, err
+		case reflect.Interface:
+			if src.IsNil() {
+				return nil
 			}
-			dst.SetMapIndex(key, value)
+		case reflect.Array, reflect.Struct:
+		default:
+			dst.Set(src)
+			return nil
 		}
-		return dst, nil
-	case reflect.Array:
-		dst := reflect.New(src.Type()).Elem()
-		for i := 0; i < src.Len(); i++ {
-			value, err := cloneSimReflect(src.Index(i))
-			if err != nil {
-				return reflect.Value{}, err
-			}
-			dst.Index(i).Set(value)
+		switch src.Kind() {
+		case reflect.Pointer:
+			dst.Set(reflect.New(src.Type().Elem()))
+		case reflect.Slice:
+			dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Len()))
+		case reflect.Map:
+			dst.Set(reflect.MakeMapWithSize(src.Type(), src.Len()))
+			frame.iter = src.MapRange()
 		}
-		return dst, nil
-	case reflect.Struct:
-		dst := reflect.New(src.Type()).Elem()
-		for i := 0; i < src.NumField(); i++ {
-			if !dst.Field(i).CanSet() {
-				return reflect.Value{}, simErrorf("payload type %s has inaccessible fields", src.Type())
-			}
-			value, err := cloneSimReflect(src.Field(i))
-			if err != nil {
-				return reflect.Value{}, err
-			}
-			dst.Field(i).Set(value)
-		}
-		return dst, nil
-	default:
-		return src, nil
+		stack = append(stack, frame)
+		return nil
 	}
+	root := reflect.New(src.Type()).Elem()
+	err := open(src, root)
+	for err == nil && len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		from, to, more, failed := top.next()
+		switch {
+		case failed != nil:
+			err = failed
+		case more:
+			err = open(from, to)
+		default:
+			refs.leave(top.refs)
+			stack[len(stack)-1] = simCloneFrame{}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	return root, nil
 }
 
 func cloneSimAction(action SimAction) SimAction {

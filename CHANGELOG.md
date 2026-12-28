@@ -33,6 +33,11 @@ All notable changes to lazily-go are documented here. This project adheres to
   depth of chart states and the exit set of a transition take linear time.
 - `ChartDefFromJSON` refuses a cycle of `parent` or `initial` states, which
   overflowed the stack or looped forever on entry or on an event.
+- `ReplayCanonicalBytes` and the copies that `SimWorld` takes of payloads and
+  observations accept values of any depth, and the encoder takes linear time:
+  200,000 nested maps ran out of memory. The bytes are unchanged. A value that
+  contains itself is refused with `ReplayEncodingError` or `ErrSimulation`; it
+  overflowed the stack before. A copied payload keeps a named pointer type.
 
 ## v0.33.0 — 2026-11-27
 
